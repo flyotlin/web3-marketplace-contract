@@ -42,7 +42,8 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
         address indexed buyer,
         address indexed seller,
         address token,
-        uint256 amount
+        uint256 amount,
+        string itemDescription
     );
     
     event FundReleased(
@@ -88,14 +89,19 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
         ISignatureTransfer.PermitTransferFrom memory permit,
         bytes calldata signature
     ) external nonReentrant returns (uint256 orderId) {
+        // Basic parameter validation
         require(seller != address(0), "Invalid seller address");
         require(seller != msg.sender, "Buyer cannot be seller");
+        require(token != address(0), "Invalid token address");
         require(amount > 0, "Amount must be greater than 0");
         require(bytes(itemDescription).length > 0, "Item description required");
         
         // Verify permit data matches order data
         require(permit.permitted.token == token, "Token mismatch");
         require(permit.permitted.amount == amount, "Amount mismatch");
+        
+        // Verify permit deadline hasn't expired (fail early with clear error)
+        require(permit.deadline >= block.timestamp, "Permit expired");
         
         // Create order
         orderId = nextOrderId++;
@@ -110,15 +116,14 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
         });
         
         // Transfer funds from buyer to this contract using Permit2
-        ISignatureTransfer.SignatureTransferDetails memory transferDetails = 
+        // Note: Creating transferDetails as a struct and passing to permitTransferFrom
+        // The Permit2 contract expects calldata, and Solidity will handle the conversion
+        permit2.permitTransferFrom(
+            permit,
             ISignatureTransfer.SignatureTransferDetails({
                 to: address(this),
                 requestedAmount: amount
-            });
-        
-        permit2.permitTransferFrom(
-            permit,
-            transferDetails,
+            }),
             msg.sender,
             signature
         );
@@ -128,7 +133,8 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
             msg.sender,
             seller,
             token,
-            amount
+            amount,
+            itemDescription
         );
     }
     

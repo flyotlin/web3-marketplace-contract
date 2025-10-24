@@ -2,7 +2,9 @@
 pragma solidity ^0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {EscrowMarketplace, IPermit2, IERC20} from "./EscrowMarketplace.sol";
+import { EscrowMarketplace } from "./EscrowMarketplace.sol";
+import { ISignatureTransfer } from "../lib/permit2/src/interfaces/ISignatureTransfer.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 // Mock ERC20 Token
 contract MockERC20 is IERC20 {
@@ -10,11 +12,18 @@ contract MockERC20 is IERC20 {
     string public symbol = "MOCK";
     uint8 public decimals = 18;
     
+    uint256 private _totalSupply;
     mapping(address => uint256) private _balances;
-    mapping(address => mapping(address => uint256)) public allowance;
+    mapping(address => mapping(address => uint256)) private _allowances;
     
     function mint(address to, uint256 amount) external {
         _balances[to] += amount;
+        _totalSupply += amount;
+        emit Transfer(address(0), to, amount);
+    }
+    
+    function totalSupply() external view override returns (uint256) {
+        return _totalSupply;
     }
     
     function balanceOf(address account) external view override returns (uint256) {
@@ -25,26 +34,33 @@ contract MockERC20 is IERC20 {
         require(_balances[msg.sender] >= amount, "Insufficient balance");
         _balances[msg.sender] -= amount;
         _balances[to] += amount;
+        emit Transfer(msg.sender, to, amount);
         return true;
     }
     
-    function approve(address spender, uint256 amount) external returns (bool) {
-        allowance[msg.sender][spender] = amount;
+    function allowance(address owner, address spender) external view override returns (uint256) {
+        return _allowances[owner][spender];
+    }
+    
+    function approve(address spender, uint256 amount) external override returns (bool) {
+        _allowances[msg.sender][spender] = amount;
+        emit Approval(msg.sender, spender, amount);
         return true;
     }
     
-    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+    function transferFrom(address from, address to, uint256 amount) external override returns (bool) {
         require(_balances[from] >= amount, "Insufficient balance");
-        require(allowance[from][msg.sender] >= amount, "Insufficient allowance");
+        require(_allowances[from][msg.sender] >= amount, "Insufficient allowance");
         _balances[from] -= amount;
         _balances[to] += amount;
-        allowance[from][msg.sender] -= amount;
+        _allowances[from][msg.sender] -= amount;
+        emit Transfer(from, to, amount);
         return true;
     }
 }
 
 // Mock Permit2
-contract MockPermit2 is IPermit2 {
+contract MockPermit2 is ISignatureTransfer {
     function permitTransferFrom(
         PermitTransferFrom memory permit,
         SignatureTransferDetails calldata transferDetails,
@@ -57,6 +73,49 @@ contract MockPermit2 is IPermit2 {
             transferDetails.to,
             transferDetails.requestedAmount
         );
+    }
+    
+    function permitWitnessTransferFrom(
+        PermitTransferFrom memory,
+        SignatureTransferDetails calldata,
+        address,
+        bytes32,
+        string calldata,
+        bytes calldata
+    ) external pure override {
+        revert("Not implemented");
+    }
+    
+    function permitTransferFrom(
+        PermitBatchTransferFrom memory,
+        SignatureTransferDetails[] calldata,
+        address,
+        bytes calldata
+    ) external pure override {
+        revert("Not implemented");
+    }
+    
+    function permitWitnessTransferFrom(
+        PermitBatchTransferFrom memory,
+        SignatureTransferDetails[] calldata,
+        address,
+        bytes32,
+        string calldata,
+        bytes calldata
+    ) external pure override {
+        revert("Not implemented");
+    }
+    
+    function DOMAIN_SEPARATOR() external pure override returns (bytes32) {
+        return bytes32(0);
+    }
+    
+    function invalidateUnorderedNonces(uint256, uint256) external pure override {
+        revert("Not implemented");
+    }
+    
+    function nonceBitmap(address, uint256) external pure override returns (uint256) {
+        return 0;
     }
 }
 
@@ -92,10 +151,10 @@ contract EscrowMarketplaceTest is Test {
     function _createPermit(uint256 amount, uint256 nonce, uint256 deadline) 
         internal 
         view 
-        returns (IPermit2.PermitTransferFrom memory) 
+        returns (ISignatureTransfer.PermitTransferFrom memory) 
     {
-        return IPermit2.PermitTransferFrom({
-            permitted: IPermit2.TokenPermissions({
+        return ISignatureTransfer.PermitTransferFrom({
+            permitted: ISignatureTransfer.TokenPermissions({
                 token: address(token),
                 amount: amount
             }),
@@ -126,7 +185,7 @@ contract EscrowMarketplaceTest is Test {
     // ============ CreateOrder Tests ============
     
     function test_CreateOrder() public {
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -159,14 +218,14 @@ contract EscrowMarketplaceTest is Test {
     }
     
     function test_CreateOrderEmitsEvent() public {
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
         );
         
         vm.expectEmit(true, true, true, true);
-        emit EscrowMarketplace.OrderCreated(0, buyer, seller, address(token), ORDER_AMOUNT);
+        emit EscrowMarketplace.OrderCreated(0, buyer, seller, address(token), ORDER_AMOUNT, "Test Item");
         
         vm.prank(buyer);
         marketplace.createOrder(
@@ -180,7 +239,7 @@ contract EscrowMarketplaceTest is Test {
     }
     
     function test_CreateOrderRevertsOnZeroSeller() public {
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -199,7 +258,7 @@ contract EscrowMarketplaceTest is Test {
     }
     
     function test_CreateOrderRevertsWhenBuyerIsSeller() public {
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -218,7 +277,7 @@ contract EscrowMarketplaceTest is Test {
     }
     
     function test_CreateOrderRevertsOnZeroAmount() public {
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             0, 
             0, 
             block.timestamp + 1 hours
@@ -237,7 +296,7 @@ contract EscrowMarketplaceTest is Test {
     }
     
     function test_CreateOrderRevertsOnEmptyDescription() public {
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -257,7 +316,7 @@ contract EscrowMarketplaceTest is Test {
     
     function test_CreateOrderRevertsOnTokenMismatch() public {
         MockERC20 wrongToken = new MockERC20();
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -276,7 +335,7 @@ contract EscrowMarketplaceTest is Test {
     }
     
     function test_CreateOrderRevertsOnAmountMismatch() public {
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -294,9 +353,48 @@ contract EscrowMarketplaceTest is Test {
         );
     }
     
+    function test_CreateOrderRevertsOnZeroToken() public {
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        vm.expectRevert("Invalid token address");
+        marketplace.createOrder(
+            seller,
+            address(0),
+            ORDER_AMOUNT,
+            "Test Item",
+            permit,
+            ""
+        );
+    }
+    
+    function test_CreateOrderRevertsOnExpiredPermit() public {
+        // Create permit with deadline in the past
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp - 1
+        );
+        
+        vm.prank(buyer);
+        vm.expectRevert("Permit expired");
+        marketplace.createOrder(
+            seller,
+            address(token),
+            ORDER_AMOUNT,
+            "Test Item",
+            permit,
+            ""
+        );
+    }
+    
     function test_CreateMultipleOrders() public {
         for (uint i = 0; i < 3; i++) {
-            IPermit2.PermitTransferFrom memory permit = _createPermit(
+            ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
                 ORDER_AMOUNT, 
                 i, 
                 block.timestamp + 1 hours
@@ -322,7 +420,7 @@ contract EscrowMarketplaceTest is Test {
     
     function test_ReleaseFund() public {
         // Create order
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -357,7 +455,7 @@ contract EscrowMarketplaceTest is Test {
     
     function test_ReleaseFundEmitsEvent() public {
         // Create order
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -391,7 +489,7 @@ contract EscrowMarketplaceTest is Test {
     
     function test_ReleaseFundRevertsOnNonBuyer() public {
         // Create order
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -415,7 +513,7 @@ contract EscrowMarketplaceTest is Test {
     
     function test_ReleaseFundRevertsOnCompletedOrder() public {
         // Create and complete order
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -446,7 +544,7 @@ contract EscrowMarketplaceTest is Test {
         marketplace.updatePlatformFee(0);
         
         // Create order
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -513,7 +611,7 @@ contract EscrowMarketplaceTest is Test {
     // ============ GetOrder Tests ============
     
     function test_GetOrder() public {
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -549,7 +647,7 @@ contract EscrowMarketplaceTest is Test {
     
     function test_EmergencyWithdraw() public {
         // Create order to have tokens in contract
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             ORDER_AMOUNT, 
             0, 
             block.timestamp + 1 hours
@@ -586,7 +684,7 @@ contract EscrowMarketplaceTest is Test {
         vm.assume(amount > 0);
         vm.assume(amount <= INITIAL_BALANCE);
         
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             amount, 
             0, 
             block.timestamp + 1 hours
@@ -626,7 +724,7 @@ contract EscrowMarketplaceTest is Test {
         marketplace.updatePlatformFee(fee);
         
         // Create order
-        IPermit2.PermitTransferFrom memory permit = _createPermit(
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
             amount, 
             0, 
             block.timestamp + 1 hours
