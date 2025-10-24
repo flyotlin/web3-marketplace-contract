@@ -749,5 +749,545 @@ contract EscrowMarketplaceTest is Test {
         
         assertEq(token.balanceOf(seller), expectedSellerAmount);
         assertEq(token.balanceOf(owner), expectedFee);
-  }
+    }
+    
+    // ============ CreateListing Tests ============
+    
+    function test_CreateListing() public {
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        assertEq(listingId, 0);
+        assertEq(marketplace.nextOrderId(), 1);
+        
+        EscrowMarketplace.Order memory listing = marketplace.getOrder(listingId);
+        assertEq(listing.buyer, address(0)); // buyer 應該是 0x0
+        assertEq(listing.seller, seller);
+        assertEq(listing.token, address(token));
+        assertEq(listing.amount, ORDER_AMOUNT);
+        assertEq(uint(listing.status), uint(EscrowMarketplace.OrderStatus.Listed));
+        assertEq(listing.itemDescription, "iPhone 15 Pro");
+        assertGt(listing.createdAt, 0);
+        
+        // 確認沒有轉移資金
+        assertEq(token.balanceOf(address(marketplace)), 0);
+    }
+    
+    function test_CreateListingEmitsEvent() public {
+        vm.expectEmit(true, true, false, true);
+        emit EscrowMarketplace.ListingCreated(0, seller, address(token), ORDER_AMOUNT, "iPhone 15 Pro");
+        
+        vm.prank(seller);
+        marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+    }
+    
+    function test_CreateListingRevertsOnZeroToken() public {
+        vm.prank(seller);
+        vm.expectRevert("Invalid token address");
+        marketplace.createListing(
+            address(0),
+            ORDER_AMOUNT,
+            "Test Item"
+        );
+    }
+    
+    function test_CreateListingRevertsOnZeroPrice() public {
+        vm.prank(seller);
+        vm.expectRevert("Price must be greater than 0");
+        marketplace.createListing(
+            address(token),
+            0,
+            "Test Item"
+        );
+    }
+    
+    function test_CreateListingRevertsOnEmptyDescription() public {
+        vm.prank(seller);
+        vm.expectRevert("Item description required");
+        marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            ""
+        );
+    }
+    
+    function test_CreateMultipleListings() public {
+        for (uint i = 0; i < 3; i++) {
+            vm.prank(seller);
+            uint256 listingId = marketplace.createListing(
+                address(token),
+                ORDER_AMOUNT * (i + 1),
+                string(abi.encodePacked("Item ", i))
+            );
+            
+            assertEq(listingId, i);
+        }
+        
+        assertEq(marketplace.nextOrderId(), 3);
+    }
+    
+    // ============ BuyListing Tests ============
+    
+    function test_BuyListing() public {
+        // Seller 先上架
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        // Buyer 購買
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        marketplace.buyListing(listingId, permit, "");
+        
+        // 檢查訂單狀態
+        EscrowMarketplace.Order memory order = marketplace.getOrder(listingId);
+        assertEq(order.buyer, buyer); // buyer 已更新
+        assertEq(order.seller, seller);
+        assertEq(uint(order.status), uint(EscrowMarketplace.OrderStatus.Created)); // 狀態變為 Created
+        
+        // 檢查資金已轉移
+        assertEq(token.balanceOf(address(marketplace)), ORDER_AMOUNT);
+        assertEq(token.balanceOf(buyer), INITIAL_BALANCE - ORDER_AMOUNT);
+    }
+    
+    function test_BuyListingEmitsEvent() public {
+        // Seller 先上架
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        // Buyer 購買
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.expectEmit(true, true, true, true);
+        emit EscrowMarketplace.ListingPurchased(listingId, buyer, seller, ORDER_AMOUNT);
+        
+        vm.prank(buyer);
+        marketplace.buyListing(listingId, permit, "");
+    }
+    
+    function test_BuyListingRevertsOnNonExistentListing() public {
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        vm.expectRevert("Order does not exist");
+        marketplace.buyListing(999, permit, "");
+    }
+    
+    function test_BuyListingRevertsOnNotListed() public {
+        // 創建一個已購買的訂單（非 Listed 狀態）
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        uint256 orderId = marketplace.createOrder(
+            seller,
+            address(token),
+            ORDER_AMOUNT,
+            "Test Item",
+            permit,
+            ""
+        );
+        
+        // 嘗試購買（但這不是 listing）
+        ISignatureTransfer.PermitTransferFrom memory permitBuy = _createPermit(
+            ORDER_AMOUNT, 
+            1, 
+            block.timestamp + 1 hours
+        );
+        
+        address buyer2 = address(4);
+        token.mint(buyer2, INITIAL_BALANCE);
+        vm.prank(buyer2);
+        token.approve(address(permit2), type(uint256).max);
+        
+        vm.prank(buyer2);
+        vm.expectRevert("Not an active listing");
+        marketplace.buyListing(orderId, permitBuy, "");
+    }
+    
+    function test_BuyListingRevertsOnAlreadyPurchased() public {
+        // Seller 上架
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        // Buyer 1 購買
+        ISignatureTransfer.PermitTransferFrom memory permit1 = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        marketplace.buyListing(listingId, permit1, "");
+        
+        // Buyer 2 嘗試購買同一個商品
+        address buyer2 = address(4);
+        token.mint(buyer2, INITIAL_BALANCE);
+        vm.prank(buyer2);
+        token.approve(address(permit2), type(uint256).max);
+        
+        ISignatureTransfer.PermitTransferFrom memory permitBuy2 = _createPermit(
+            ORDER_AMOUNT, 
+            1, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer2);
+        vm.expectRevert("Not an active listing");
+        marketplace.buyListing(listingId, permitBuy2, "");
+    }
+    
+    function test_BuyListingRevertsWhenSellerBuysOwn() public {
+        // Seller 上架
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        // Seller 嘗試購買自己的商品
+        token.mint(seller, INITIAL_BALANCE);
+        vm.prank(seller);
+        token.approve(address(permit2), type(uint256).max);
+        
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(seller);
+        vm.expectRevert("Seller cannot buy own listing");
+        marketplace.buyListing(listingId, permit, "");
+    }
+    
+    function test_BuyListingRevertsOnTokenMismatch() public {
+        // Seller 上架
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        // 創建不匹配的 permit（不同的 token）
+        MockERC20 wrongToken = new MockERC20();
+        ISignatureTransfer.PermitTransferFrom memory permit = ISignatureTransfer.PermitTransferFrom({
+            permitted: ISignatureTransfer.TokenPermissions({
+                token: address(wrongToken),
+                amount: ORDER_AMOUNT
+            }),
+            nonce: 0,
+            deadline: block.timestamp + 1 hours
+        });
+        
+        vm.prank(buyer);
+        vm.expectRevert("Token mismatch");
+        marketplace.buyListing(listingId, permit, "");
+    }
+    
+    function test_BuyListingRevertsOnAmountMismatch() public {
+        // Seller 上架
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        // 創建不匹配的 permit（不同的金額）
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT + 1, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        vm.expectRevert("Amount mismatch");
+        marketplace.buyListing(listingId, permit, "");
+    }
+    
+    function test_BuyListingRevertsOnExpiredPermit() public {
+        // Seller 上架
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        // 創建過期的 permit
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp - 1
+        );
+        
+        vm.prank(buyer);
+        vm.expectRevert("Permit expired");
+        marketplace.buyListing(listingId, permit, "");
+    }
+    
+    // ============ GetActiveListings Tests ============
+    
+    function test_GetActiveListings_Empty() public view {
+        uint256[] memory listings = marketplace.getActiveListings();
+        assertEq(listings.length, 0);
+    }
+    
+    function test_GetActiveListings_Single() public {
+        // 創建一個 listing
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        uint256[] memory listings = marketplace.getActiveListings();
+        assertEq(listings.length, 1);
+        assertEq(listings[0], listingId);
+    }
+    
+    function test_GetActiveListings_Multiple() public {
+        // 創建多個 listings
+        for (uint i = 0; i < 3; i++) {
+            vm.prank(seller);
+            marketplace.createListing(
+                address(token),
+                ORDER_AMOUNT * (i + 1),
+                string(abi.encodePacked("Item ", i))
+            );
+        }
+        
+        uint256[] memory listings = marketplace.getActiveListings();
+        assertEq(listings.length, 3);
+        assertEq(listings[0], 0);
+        assertEq(listings[1], 1);
+        assertEq(listings[2], 2);
+    }
+    
+    function test_GetActiveListings_ExcludesPurchased() public {
+        // 創建 3 個 listings
+        vm.prank(seller);
+        uint256 listing1 = marketplace.createListing(address(token), ORDER_AMOUNT, "Item 1");
+        
+        vm.prank(seller);
+        uint256 listing2 = marketplace.createListing(address(token), ORDER_AMOUNT, "Item 2");
+        
+        vm.prank(seller);
+        uint256 listing3 = marketplace.createListing(address(token), ORDER_AMOUNT, "Item 3");
+        
+        // 購買第 2 個 listing
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        marketplace.buyListing(listing2, permit, "");
+        
+        // 查詢應該只返回 listing1 和 listing3
+        uint256[] memory listings = marketplace.getActiveListings();
+        assertEq(listings.length, 2);
+        assertEq(listings[0], listing1);
+        assertEq(listings[1], listing3);
+    }
+    
+    function test_GetActiveListings_ExcludesCompleted() public {
+        // 創建並完成整個流程
+        vm.prank(seller);
+        uint256 listing1 = marketplace.createListing(address(token), ORDER_AMOUNT, "Item 1");
+        
+        vm.prank(seller);
+        uint256 listing2 = marketplace.createListing(address(token), ORDER_AMOUNT, "Item 2");
+        
+        // 購買 listing1
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        marketplace.buyListing(listing1, permit, "");
+        
+        // 完成 listing1
+        vm.prank(buyer);
+        marketplace.releaseFund(listing1);
+        
+        // 應該只返回 listing2
+        uint256[] memory listings = marketplace.getActiveListings();
+        assertEq(listings.length, 1);
+        assertEq(listings[0], listing2);
+    }
+    
+    function test_GetActiveListings_ExcludesNormalOrders() public {
+        // 創建一個 listing
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(address(token), ORDER_AMOUNT, "Listing");
+        
+        // 創建一個普通訂單（使用 createOrder）
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        marketplace.createOrder(
+            seller,
+            address(token),
+            ORDER_AMOUNT,
+            "Normal Order",
+            permit,
+            ""
+        );
+        
+        // 應該只返回 listing，不包含普通訂單
+        uint256[] memory listings = marketplace.getActiveListings();
+        assertEq(listings.length, 1);
+        assertEq(listings[0], listingId);
+    }
+    
+    // ============ Integration Tests - Full Listing Flow ============
+    
+    function test_FullListingFlow() public {
+        // 1. Seller 上架商品
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            ORDER_AMOUNT,
+            "iPhone 15 Pro"
+        );
+        
+        // 驗證上架狀態
+        EscrowMarketplace.Order memory listing = marketplace.getOrder(listingId);
+        assertEq(listing.buyer, address(0));
+        assertEq(uint(listing.status), uint(EscrowMarketplace.OrderStatus.Listed));
+        
+        // 2. Buyer 購買
+        ISignatureTransfer.PermitTransferFrom memory permit = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        marketplace.buyListing(listingId, permit, "");
+        
+        // 驗證購買後狀態
+        EscrowMarketplace.Order memory order = marketplace.getOrder(listingId);
+        assertEq(order.buyer, buyer);
+        assertEq(uint(order.status), uint(EscrowMarketplace.OrderStatus.Created));
+        assertEq(token.balanceOf(address(marketplace)), ORDER_AMOUNT);
+        
+        // 3. Buyer 確認收貨並釋放資金
+        vm.prank(buyer);
+        marketplace.releaseFund(listingId);
+        
+        // 驗證完成狀態
+        EscrowMarketplace.Order memory completedOrder = marketplace.getOrder(listingId);
+        assertEq(uint(completedOrder.status), uint(EscrowMarketplace.OrderStatus.Completed));
+        
+        uint256 feeAmount = (ORDER_AMOUNT * marketplace.platformFee()) / marketplace.FEE_DENOMINATOR();
+        uint256 sellerAmount = ORDER_AMOUNT - feeAmount;
+        
+        assertEq(token.balanceOf(seller), sellerAmount);
+        assertEq(token.balanceOf(owner), feeAmount);
+        assertEq(token.balanceOf(address(marketplace)), 0);
+    }
+    
+    function test_MixedOrdersAndListings() public {
+        // 創建一個 listing
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(address(token), ORDER_AMOUNT, "Listing");
+        
+        // 創建一個普通訂單
+        ISignatureTransfer.PermitTransferFrom memory permit1 = _createPermit(
+            ORDER_AMOUNT, 
+            0, 
+            block.timestamp + 1 hours
+        );
+        
+        vm.prank(buyer);
+        uint256 orderId = marketplace.createOrder(
+            seller,
+            address(token),
+            ORDER_AMOUNT,
+            "Normal Order",
+            permit1,
+            ""
+        );
+        
+        // 驗證兩種訂單類型共存
+        assertEq(marketplace.nextOrderId(), 2);
+        
+        EscrowMarketplace.Order memory listing = marketplace.getOrder(listingId);
+        assertEq(uint(listing.status), uint(EscrowMarketplace.OrderStatus.Listed));
+        assertEq(listing.buyer, address(0));
+        
+        EscrowMarketplace.Order memory order = marketplace.getOrder(orderId);
+        assertEq(uint(order.status), uint(EscrowMarketplace.OrderStatus.Created));
+        assertEq(order.buyer, buyer);
+        
+        // 只有 listing 會出現在 active listings 中
+        uint256[] memory listings = marketplace.getActiveListings();
+        assertEq(listings.length, 1);
+        assertEq(listings[0], listingId);
+    }
+    
+    // ============ Fuzz Tests for Listing ============
+    
+    function testFuzz_CreateListingPrice(uint128 price) public {
+        vm.assume(price > 0);
+        
+        vm.prank(seller);
+        uint256 listingId = marketplace.createListing(
+            address(token),
+            price,
+            "Test Item"
+        );
+        
+        EscrowMarketplace.Order memory listing = marketplace.getOrder(listingId);
+        assertEq(listing.amount, price);
+        assertEq(uint(listing.status), uint(EscrowMarketplace.OrderStatus.Listed));
+    }
 }
