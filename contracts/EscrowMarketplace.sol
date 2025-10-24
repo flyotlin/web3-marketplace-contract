@@ -94,7 +94,7 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
     
     constructor(address _permit2, address initialOwner) Ownable(initialOwner) {
         require(_permit2 != address(0), "Invalid Permit2 address");
-        require(initialOwner != address(0), "Invalid owner address");
+        // Note: Ownable constructor already checks initialOwner != address(0)
         permit2 = IPermit2(_permit2);
     }
     
