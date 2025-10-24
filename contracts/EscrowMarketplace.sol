@@ -15,10 +15,11 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
     uint256 public platformFee = 250;
     uint256 public constant FEE_DENOMINATOR = 10000;
     
-    // Order status enum - MVP only needs Created and Completed
+    // Order status enum
     enum OrderStatus {
-        Created,
-        Completed
+        Listed,      // 0 - 商品上架中（buyer = address(0)）
+        Created,     // 1 - 訂單已創建（buyer 已付款）
+        Completed    // 2 - 已完成
     }
     
     // Order structure
@@ -54,6 +55,21 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
     );
     
     event PlatformFeeUpdated(uint256 newFee);
+    
+    event ListingCreated(
+        uint256 indexed orderId,
+        address indexed seller,
+        address token,
+        uint256 price,
+        string itemDescription
+    );
+    
+    event ListingPurchased(
+        uint256 indexed orderId,
+        address indexed buyer,
+        address indexed seller,
+        uint256 amount
+    );
     
     // Modifiers
     modifier onlyBuyer(uint256 orderId) {
@@ -167,6 +183,103 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
         }
         
         emit FundReleased(orderId, order.seller, sellerAmount, feeAmount);
+    }
+    
+    /**
+     * @dev Seller creates a listing (商品上架)
+     * @param token ERC20 token address (e.g., USDC)
+     * @param price Price of the item
+     * @param itemDescription Description of the item
+     */
+    function createListing(
+        address token,
+        uint256 price,
+        string calldata itemDescription
+    ) external returns (uint256 orderId) {
+        require(token != address(0), "Invalid token address");
+        require(price > 0, "Price must be greater than 0");
+        require(bytes(itemDescription).length > 0, "Item description required");
+        
+        // Create listing with buyer = address(0)
+        orderId = nextOrderId++;
+        orders[orderId] = Order({
+            buyer: address(0),      // 上架狀態時 buyer 為 0x0
+            seller: msg.sender,
+            token: token,
+            amount: price,
+            createdAt: block.timestamp,
+            status: OrderStatus.Listed,
+            itemDescription: itemDescription
+        });
+        
+        emit ListingCreated(orderId, msg.sender, token, price, itemDescription);
+    }
+    
+    /**
+     * @dev Buyer purchases a listing (購買上架商品)
+     * @param orderId The listing ID to purchase
+     * @param permit Permit2 transfer data
+     * @param signature Buyer's signature for Permit2
+     */
+    function buyListing(
+        uint256 orderId,
+        ISignatureTransfer.PermitTransferFrom memory permit,
+        bytes calldata signature
+    ) external nonReentrant orderExists(orderId) {
+        Order storage order = orders[orderId];
+        
+        // Verify listing is active
+        require(order.status == OrderStatus.Listed, "Not an active listing");
+        require(order.buyer == address(0), "Listing already purchased");
+        require(order.seller != msg.sender, "Seller cannot buy own listing");
+        
+        // Verify permit data matches listing data
+        require(permit.permitted.token == order.token, "Token mismatch");
+        require(permit.permitted.amount == order.amount, "Amount mismatch");
+        require(permit.deadline >= block.timestamp, "Permit expired");
+        
+        // Update order: set buyer and change status to Created
+        order.buyer = msg.sender;
+        order.status = OrderStatus.Created;
+        
+        // Transfer funds from buyer to this contract using Permit2
+        permit2.permitTransferFrom(
+            permit,
+            ISignatureTransfer.SignatureTransferDetails({
+                to: address(this),
+                requestedAmount: order.amount
+            }),
+            msg.sender,
+            signature
+        );
+        
+        emit ListingPurchased(orderId, msg.sender, order.seller, order.amount);
+    }
+    
+    /**
+     * @dev Get all active listings (查詢所有上架中的商品)
+     * @return activeListings Array of order IDs with Listed status
+     */
+    function getActiveListings() external view returns (uint256[] memory) {
+        // Count active listings
+        uint256 count = 0;
+        for (uint256 i = 0; i < nextOrderId; i++) {
+            if (orders[i].status == OrderStatus.Listed && orders[i].buyer == address(0)) {
+                count++;
+            }
+        }
+        
+        // Create array and populate
+        uint256[] memory activeListings = new uint256[](count);
+        uint256 index = 0;
+        for (uint256 i = 0; i < nextOrderId; i++) {
+            if (orders[i].status == OrderStatus.Listed && orders[i].buyer == address(0)) {
+                activeListings[index] = i;
+                index++;
+            }
+        }
+        
+        return activeListings;
     }
     
     /**
