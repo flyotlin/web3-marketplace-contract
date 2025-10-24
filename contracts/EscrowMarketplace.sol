@@ -3,40 +3,13 @@ pragma solidity ^0.8.28;
 
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
+import { ISignatureTransfer } from "../lib/permit2/src/interfaces/ISignatureTransfer.sol";
+import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
-interface IPermit2 {
-    struct TokenPermissions {
-        address token;
-        uint256 amount;
-    }
-
-    struct PermitTransferFrom {
-        TokenPermissions permitted;
-        uint256 nonce;
-        uint256 deadline;
-    }
-
-    struct SignatureTransferDetails {
-        address to;
-        uint256 requestedAmount;
-    }
-
-    function permitTransferFrom(
-        PermitTransferFrom memory permit,
-        SignatureTransferDetails calldata transferDetails,
-        address owner,
-        bytes calldata signature
-    ) external;
-}
-
-interface IERC20 {
-    function transfer(address to, uint256 amount) external returns (bool);
-    function balanceOf(address account) external view returns (uint256);
-}
 
 contract EscrowMarketplace is ReentrancyGuard, Ownable {
     // Permit2 contract address (Mainnet: 0x000000000022D473030F116dDEE9F6B43aC78BA3)
-    IPermit2 public immutable permit2;
+    ISignatureTransfer public immutable permit2;
     
     // Platform fee (in basis points, e.g., 250 = 2.5%)
     uint256 public platformFee = 250;
@@ -95,7 +68,7 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
     constructor(address _permit2, address initialOwner) Ownable(initialOwner) {
         require(_permit2 != address(0), "Invalid Permit2 address");
         // Note: Ownable constructor already checks initialOwner != address(0)
-        permit2 = IPermit2(_permit2);
+        permit2 = ISignatureTransfer(_permit2);
     }
     
     /**
@@ -112,7 +85,7 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
         address token,
         uint256 amount,
         string calldata itemDescription,
-        IPermit2.PermitTransferFrom calldata permit,
+        ISignatureTransfer.PermitTransferFrom memory permit,
         bytes calldata signature
     ) external nonReentrant returns (uint256 orderId) {
         require(seller != address(0), "Invalid seller address");
@@ -137,8 +110,8 @@ contract EscrowMarketplace is ReentrancyGuard, Ownable {
         });
         
         // Transfer funds from buyer to this contract using Permit2
-        IPermit2.SignatureTransferDetails memory transferDetails = 
-            IPermit2.SignatureTransferDetails({
+        ISignatureTransfer.SignatureTransferDetails memory transferDetails = 
+            ISignatureTransfer.SignatureTransferDetails({
                 to: address(this),
                 requestedAmount: amount
             });
